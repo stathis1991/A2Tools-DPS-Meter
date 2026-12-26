@@ -27,7 +27,8 @@
 //!   skill breakdown (JSON), for the companion app's Details.
 //! - `/overlay/labels`: the page's words as JSON (class and metric names), for
 //!   the companion app; `/overlay/events?client=app` is the app's feed, which
-//!   counts it as connected (`app_watchers`).
+//!   counts it as connected (`app_watchers`) while it says it is still there
+//!   (`/overlay/alive?client=app`, every 15 s).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -58,8 +59,39 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// meter can hide its own window while one is (Settings → Streaming).
 static APP_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// How many companion apps are reading the feed.
+/// When an app last said it is there (`/overlay/alive?client=app`, which the
+/// app asks every 15 s, or opening its feed): ms on `clock_ms`, 0 never.
+static APP_SEEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// An app that hasn't said it is there for this long counts as gone. A phone
+/// that sleeps or leaves the network keeps its feed's connection open until
+/// the writes back up, which can take minutes, and meanwhile "hide the meter
+/// while the app is connected" would keep the meter hidden.
+const APP_GONE_AFTER: Duration = Duration::from_secs(45);
+
+/// Milliseconds since the server's clock started, never 0.
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX).max(1)
+}
+
+fn note_app_seen() {
+    APP_SEEN_MS.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an app that said it was there at `seen` (0 never) still counts at `now`.
+fn app_still_there(seen: u64, now: u64) -> bool {
+    let gone_after = u64::try_from(APP_GONE_AFTER.as_millis()).unwrap_or(u64::MAX);
+    seen > 0 && now.saturating_sub(seen) < gone_after
+}
+
+/// How many companion apps are reading the feed: their feeds open, while one
+/// has said lately that it is there.
 pub fn app_watchers() -> usize {
+    let seen = APP_SEEN_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if !app_still_there(seen, clock_ms()) {
+        return 0;
+    }
     APP_WATCHERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -68,6 +100,7 @@ struct AppWatcher;
 
 impl AppWatcher {
     fn new() -> Self {
+        note_app_seen();
         APP_WATCHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self
     }
@@ -467,6 +500,13 @@ async fn handle(mut stream: TcpStream, shared: &Shared, stop: watch::Receiver<bo
             let json = serde_json::to_string(&labels).unwrap_or_else(|_| "{}".into());
             let _ = respond(&mut stream, 200, "application/json", &[], json.as_bytes()).await;
         }
+        // An app saying it is still there (`app_watchers`).
+        "/overlay/alive" => {
+            if req.param("client") == Some("app") {
+                note_app_seen();
+            }
+            let _ = respond(&mut stream, 200, "application/json", &[], b"{}").await;
+        }
         "/overlay/events" => {
             let _watcher = (req.param("client") == Some("app")).then(AppWatcher::new);
             events(stream, shared, given, stop).await
@@ -803,6 +843,13 @@ pub(crate) mod tests {
         assert!(widget.contains(r#"src="../_sdk/a2.js""#), "{widget}");
         assert_eq!(get(addr, "/overlay/k/k3y/plugin/demo/other.html").0, 404);
         server.stop();
+    }
+
+    #[test]
+    fn an_app_counts_while_it_says_it_is_there() {
+        assert!(!app_still_there(0, 5_000), "never seen");
+        assert!(app_still_there(1_000, 1_000 + 44_000));
+        assert!(!app_still_there(1_000, 1_000 + 45_000), "gone after 45 s without a word");
     }
 
     #[test]

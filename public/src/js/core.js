@@ -9015,12 +9015,25 @@ class DpsApp {
       pairCode = pairShown ? code : "";
       showPair();
     });
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden && pairShown) {
+    // Hidden again whenever Settings goes away (the meter window can be on
+    // a stream): the panel closed however it was, another section shown, or
+    // the window hidden.
+    const hidePair = () => {
+      if (pairShown) {
         pairShown = false;
         showPair();
       }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) hidePair();
     });
+    document.addEventListener("settingsSectionShown", hidePair);
+    const settingsPanel = group.closest?.(".settingsPanel");
+    if (settingsPanel && typeof MutationObserver === "function") {
+      new MutationObserver(() => {
+        if (!settingsPanel.classList.contains("isOpen")) hidePair();
+      }).observe(settingsPanel, { attributes: true, attributeFilter: ["class"] });
+    }
 
     if (appHide) {
       appHide.checked = this.safeGetSetting("dpsMeter.streamOverlayHideForApp") === "true";

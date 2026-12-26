@@ -13,9 +13,10 @@
 //! with. The announcement never carries the key: only `id`, a short hash of
 //! it, by which the app tells its own meter from others on the network.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use sha2::Digest;
 
 /// The service type the app browses for.
@@ -70,12 +71,22 @@ pub struct Announcer {
     fullname: String,
     port: u16,
     id: String,
+    ips: Vec<Ipv4Addr>,
 }
 
+/// How long the goodbye (the announcement withdrawn) may take to go out.
+const GOODBYE_WAIT: Duration = Duration::from_millis(500);
+
 impl Announcer {
-    /// Announce the feed on `port` for the key `key`. `None`, with a line in
-    /// the log, when the network does not allow it (the QR code still works).
-    pub fn start(port: u16, key: &str) -> Option<Self> {
+    /// Announce the feed on `port` for the key `key`, on the home network
+    /// only: the interfaces of `ips` (`lan_ipv4s`), never a VPN, Wintun,
+    /// Hyper-V or WSL adapter, whose addresses stay unpublished. `None`, with
+    /// a line in the log, when the network does not allow it (the QR code
+    /// still works).
+    pub fn start(port: u16, key: &str, ips: &[Ipv4Addr]) -> Option<Self> {
+        if ips.is_empty() {
+            return None;
+        }
         let id = key_id(key);
         let daemon = match ServiceDaemon::new() {
             Ok(d) => d,
@@ -84,13 +95,23 @@ impl Announcer {
                 return None;
             }
         };
+        // Every interface off, then those of the home network on (the last
+        // selection that matches an interface wins).
+        let addrs: Vec<IpAddr> = ips.iter().map(|ip| IpAddr::V4(*ip)).collect();
+        let home: Vec<IfKind> = addrs.iter().map(|a| IfKind::Addr(*a)).collect();
+        if let Err(e) = daemon.disable_interface(IfKind::All).and_then(|()| daemon.enable_interface(home)) {
+            tracing::warn!("Companion app: could not pick the network for mDNS ({e}); pairing by QR code still works");
+            let _ = daemon.shutdown();
+            return None;
+        }
         // A host name of our own: the computer's own `.local` name belongs to
         // the system's responder (Bonjour, Avahi, Windows), and answering for
         // it too would make the two argue.
         let host = format!("a2dps-{id}.local.");
         let props = [("v", "1"), ("id", id.as_str()), ("ver", env!("CARGO_PKG_VERSION"))];
-        let info = match ServiceInfo::new(SERVICE_TYPE, &instance_name(&id), &host, "", port, &props[..]) {
-            Ok(info) => info.enable_addr_auto(),
+        // Those addresses only, not every interface's (`enable_addr_auto`).
+        let info = match ServiceInfo::new(SERVICE_TYPE, &instance_name(&id), &host, &addrs[..], port, &props[..]) {
+            Ok(info) => info,
             Err(e) => {
                 tracing::warn!("Companion app: could not describe the service: {e}");
                 let _ = daemon.shutdown();
@@ -104,18 +125,23 @@ impl Announcer {
             return None;
         }
         tracing::info!("Companion app: announced as {fullname} on port {port}");
-        Some(Self { daemon, fullname, port, id })
+        Some(Self { daemon, fullname, port, id, ips: ips.to_vec() })
     }
 
-    /// Whether this announcement is for `port` and `key` (else it is redone).
-    pub fn matches(&self, port: u16, key: &str) -> bool {
-        self.port == port && self.id == key_id(key)
+    /// Whether this announcement is for `port`, `key` and the addresses
+    /// `ips` (else it is redone).
+    pub fn matches(&self, port: u16, key: &str, ips: &[Ipv4Addr]) -> bool {
+        self.port == port && self.id == key_id(key) && self.ips == ips
     }
 }
 
 impl Drop for Announcer {
     fn drop(&mut self) {
-        let _ = self.daemon.unregister(&self.fullname);
+        // The goodbye goes out before the daemon stops, so apps drop the
+        // meter now rather than when its record expires.
+        if let Ok(done) = self.daemon.unregister(&self.fullname) {
+            let _ = done.recv_timeout(GOODBYE_WAIT);
+        }
         let _ = self.daemon.shutdown();
     }
 }

@@ -176,14 +176,20 @@ impl Manager {
         let key = settings.get(TOKEN_KEY).unwrap_or_default();
         match listening {
             Some(port) if !self.bind_ip.is_loopback() && !key.is_empty() => {
-                if !announcer.as_ref().is_some_and(|a| a.matches(port, &key)) {
+                let ips = lan_ipv4s();
+                if !announcer.as_ref().is_some_and(|a| a.matches(port, &key, &ips)) {
                     // The old one goes first, so the two never answer at once.
                     *announcer = None;
-                    *announcer = discovery::Announcer::start(port, &key);
+                    *announcer = discovery::Announcer::start(port, &key, &ips);
                 }
             }
             _ => *announcer = None,
         }
+    }
+
+    /// The announcement withdrawn (its goodbye sent), as the meter quits.
+    pub fn withdraw(&self) {
+        *self.announcer.lock() = None;
     }
 
     /// The companion app's pairing code, a QR code (SVG) of its pairing link,
@@ -550,17 +556,19 @@ fn details_json(app: &tauri::AppHandle, name: &str, you: bool) -> Option<String>
     let look = state.stream_overlay.look();
     let opts = snapshot::ViewOptions::from_settings(|k| state.settings.get(k)).with_look(&look);
     let shown = snapshot::build(&dps, opts, &look);
-    let actor = shown
-        .rows
-        .iter()
-        .find(|r| !r.others && if you { r.you } else { r.name == name })
-        .map(|r| r.aid)
-        .filter(|&id| id > 0)?;
+    // By the name shown: two rows of one name can't be told apart, so neither
+    // is answered for (the app shows no Details rather than the wrong ones).
+    let mut matching = shown.rows.iter().filter(|r| !r.others && if you { r.you } else { r.name == name });
+    let actor = matching.next().map(|r| r.aid).filter(|&id| id > 0)?;
+    if matching.next().is_some() {
+        return None;
+    }
     let mut targets = dps.detail_target_ids.clone();
     if targets.is_empty() && dps.target_id > 0 {
         targets.push(dps.target_id);
     }
     targets.retain(|&t| t > 0);
+    targets.sort_unstable();
     targets.dedup();
     let reader = crate::app::details_reader(&state);
     let per_target: Vec<_> = targets.iter().map(|&t| reader.get_target_details(t, Some(&[actor]))).collect();

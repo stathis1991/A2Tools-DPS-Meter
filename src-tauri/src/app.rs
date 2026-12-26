@@ -1274,6 +1274,18 @@ async fn stream_overlay_configure(
     Ok(crate::stream_overlay::sync(&app))
 }
 
+/// The companion app's network announcement withdrawn as the meter quits,
+/// so apps drop it now (stream_overlay::discovery sends the goodbye).
+#[cfg(feature = "online")]
+fn withdraw_companion_announcement(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.stream_overlay.withdraw();
+    }
+}
+
+#[cfg(not(feature = "online"))]
+fn withdraw_companion_announcement(_app: &tauri::AppHandle) {}
+
 #[cfg(feature = "online")]
 /// The companion app's pairing code (a QR code, SVG) while the overlay runs:
 /// asked for by "Show pairing code" only, never part of the status.
@@ -4402,6 +4414,7 @@ pub fn run() {
                 if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                     save_queued_fights(app);
                     flush_settings_before_exit(app);
+                    withdraw_companion_announcement(app);
                 }
             })
             .build())
